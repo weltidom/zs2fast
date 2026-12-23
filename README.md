@@ -9,7 +9,7 @@ A fast Python extension for converting Zwick ZS2 test machine files to Parquet f
 - Extracts evaluated parameters and test results with units
 - Converts to Parquet format using Apache Arrow
 - Built with PyO3 for seamless Python integration
-- Supports Python 3.9–3.12 on Linux, macOS, and Windows
+- Supports Python 3.9–3.15 on Linux, macOS, and Windows
 
 ## Installation
 
@@ -21,7 +21,7 @@ pip install zs2fast
 
 ### From Source
 
-Requires Rust and Python 3.9+.
+Requires Rust 1.88+ and Python 3.9+.
 
 ```bash
 # Install maturin
@@ -111,8 +111,8 @@ maturin build --release
 ```
 
 Note: for this PyO3 extension module on macOS, prefer `maturin build`/`maturin develop`.
-Running plain `cargo build --release` can fail with unresolved Python symbols
-(`_Py*`, `__Py_*`) during linking.
+Running plain `cargo build --release` can fail during linking, either with unresolved
+Python symbols (`_Py*`, `__Py_*`) or with `library 'python3.x' not found`.
 
 ### Lint
 
@@ -125,6 +125,13 @@ cargo clippy
 
 ```bash
 cargo test
+```
+
+If linking fails with `library 'python3.x' not found` (this happens with the Python
+bundled with macOS), skip linking against Python:
+
+```bash
+PYO3_BUILD_EXTENSION_MODULE=1 cargo test
 ```
 
 ## License

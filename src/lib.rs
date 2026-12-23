@@ -123,7 +123,9 @@ fn zs2_to_parquet(
         let name_len = data[i] as usize;
         i += 1;
         ensure_len(i + name_len, n, i)?;
-        let name = str::from_utf8(&data[i..i + name_len])?.to_string();
+        let name = str::from_utf8(&data[i..i + name_len])
+            .map_err(Zs2Error::from)?
+            .to_string();
         i += name_len;
 
         if i >= n {
@@ -389,7 +391,9 @@ fn zs2_channels_to_parquet(input_zs2: &str, output_parquet: &str) -> PyResult<()
         let name_len = data[i] as usize;
         i += 1;
         ensure_len(i + name_len, n, i)?;
-        let name = str::from_utf8(&data[i..i + name_len])?.to_string();
+        let name = str::from_utf8(&data[i..i + name_len])
+            .map_err(Zs2Error::from)?
+            .to_string();
         i += name_len;
 
         if i >= n {
@@ -743,7 +747,9 @@ fn zs2_channels_to_parquet(input_zs2: &str, output_parquet: &str) -> PyResult<()
         let name_len = data[i] as usize;
         i += 1;
         ensure_len(i + name_len, n, i)?;
-        let name = str::from_utf8(&data[i..i + name_len])?.to_string();
+        let name = str::from_utf8(&data[i..i + name_len])
+            .map_err(Zs2Error::from)?
+            .to_string();
         i += name_len;
 
         if i >= n {
@@ -1077,7 +1083,9 @@ fn export_enriched_params_impl(input_zs2: &str, output_parquet: &str) -> PyResul
         let name_len = data[i] as usize;
         i += 1;
         ensure_len(i + name_len, n, i)?;
-        let name = str::from_utf8(&data[i..i + name_len])?.to_string();
+        let name = str::from_utf8(&data[i..i + name_len])
+            .map_err(Zs2Error::from)?
+            .to_string();
         i += name_len;
 
         if i >= n {
@@ -1763,8 +1771,8 @@ fn decode_qs_textpar(blob: &[u8]) -> Option<String> {
             let text_bytes = &blob[5..5 + need];
             if text_bytes.len().is_multiple_of(2) {
                 let mut units = Vec::with_capacity(text_bytes.len() / 2);
-                for c in text_bytes.chunks_exact(2) {
-                    units.push(u16::from_le_bytes([c[0], c[1]]));
+                for c in text_bytes.as_chunks::<2>().0 {
+                    units.push(u16::from_le_bytes(*c));
                 }
                 let s = String::from_utf16_lossy(&units)
                     .trim_end_matches('\0')
@@ -1787,8 +1795,8 @@ fn decode_utf16le(bytes: &[u8]) -> Res<String> {
 
     // Convert bytes to u16 code units
     let mut code_units: Vec<u16> = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
-        code_units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+    for chunk in bytes.as_chunks::<2>().0 {
+        code_units.push(u16::from_le_bytes(*chunk));
     }
 
     // Use Rust's built-in UTF-16 decoder which properly handles surrogate pairs
@@ -1924,7 +1932,9 @@ fn export_sample_results_impl(input_zs2: &str, output_parquet: &str) -> PyResult
         let name_len = data[i] as usize;
         i += 1;
         ensure_len(i + name_len, n, i)?;
-        let name = str::from_utf8(&data[i..i + name_len])?.to_string();
+        let name = str::from_utf8(&data[i..i + name_len])
+            .map_err(Zs2Error::from)?
+            .to_string();
         i += name_len;
 
         if i >= n {
