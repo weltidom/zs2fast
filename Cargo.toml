@@ -2,6 +2,7 @@
 name = "zs2fast"
 version = "0.6.2"
 edition = "2021"
+rust-version = "1.88"
 description = "Fast Rust/PyO3 parser for ZS2 files with Parquet export"
 license = "MIT"
 repository = "https://github.com/weltidom/zs2fast"
@@ -12,12 +13,12 @@ name = "zs2fast"
 crate-type = ["cdylib"]   # for Python extension
 
 [dependencies]
-pyo3 = { version = "0.24.1", features = ["extension-module", "abi3-py39"] }
+pyo3 = { version = "0.30", features = ["abi3-py39"] }
 flate2 = "1"
-thiserror = "1"
+thiserror = "2"
 # Arrow/Parquet: keep versions aligned
-arrow = "53"
-parquet = "53"
+arrow = "60"
+parquet = "60"
 
 [profile.release]
 opt-level = 3
