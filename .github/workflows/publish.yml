@@ -11,7 +11,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-latest, windows-latest] # 24.04: keeps wheels usable on older Linux systems
 
     steps:
     - uses: actions/checkout@v7
