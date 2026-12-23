@@ -31,3 +31,8 @@ ENV/
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Measurement data (may contain customer information)
+*.zs2
+*.xlsx
+*.parquet

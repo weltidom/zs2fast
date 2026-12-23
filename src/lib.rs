@@ -2,7 +2,7 @@ use flate2::read::GzDecoder;
 use pyo3::exceptions::PyDeprecationWarning;
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::str;
@@ -370,9 +370,10 @@ fn zs2_channels_to_parquet(input_zs2: &str, output_parquet: &str) -> PyResult<()
         unit_name: String,
     }
 
-    let mut eig_dict_by_elem: HashMap<u32, ParamDictEntry> = HashMap::new();
-    let mut cm_dict_by_elem: HashMap<u32, ParamDictEntry> = HashMap::new();
+    let mut eig_dict_by_elem: BTreeMap<u32, ParamDictEntry> = BTreeMap::new();
+    let mut cm_dict_by_elem: BTreeMap<u32, ParamDictEntry> = BTreeMap::new();
     let mut channel_trs_ids: HashMap<String, u32> = HashMap::new(); // "sample_{s}/ch_{idx}" -> TrsChannelId
+    let mut unit_tables = UnitTables::default();
     let mut samples_seen: Vec<u32> = Vec::new(); // list of sample indices found
 
     let mut i = 4usize;
@@ -403,12 +404,12 @@ fn zs2_channels_to_parquet(input_zs2: &str, output_parquet: &str) -> PyResult<()
         let dtype = data[i];
         let path = name_stack.join("/") + "/" + &name;
         let is_eigenschaftenliste = path.contains("/EigenschaftenListe/");
-        let is_channel_manager = path.contains("/SeriesDef/TestTaskDefs/")
-            && path.contains("/ChannelManager/ChannelManager/Elem");
-        let elem_idx_opt = if is_eigenschaftenliste || is_channel_manager {
+        let channel_definition_idx = extract_channel_definition_index(&path);
+        let is_channel_manager = channel_definition_idx.is_some();
+        let elem_idx_opt = if is_eigenschaftenliste {
             extract_elem_index(&path)
         } else {
-            None
+            channel_definition_idx
         };
 
         match dtype {
@@ -489,6 +490,12 @@ fn zs2_channels_to_parquet(input_zs2: &str, output_parquet: &str) -> PyResult<()
                 }
                 let need = char_count * 2;
                 ensure_len(i + need, n, i)?;
+
+                if path.contains("/UnitTables/") {
+                    if let Ok(text) = decode_utf16le(&data[i..i + need]) {
+                        unit_tables.record_text(&path, text.trim());
+                    }
+                }
 
                 // Extract parameter names from Name/Text in EigenschaftenListe
                 if is_eigenschaftenliste && path.ends_with("/Name/Text") {
@@ -588,6 +595,9 @@ fn zs2_channels_to_parquet(input_zs2: &str, output_parquet: &str) -> PyResult<()
                         }
                     }
                 } else {
+                    if let Some(&[a, b, c, d]) = data.get(i + 1..i + 5) {
+                        unit_tables.record_number(&path, u32::from_le_bytes([a, b, c, d]) as f64);
+                    }
                     i += 1 + 4;
                 }
             }
@@ -633,7 +643,12 @@ fn zs2_channels_to_parquet(input_zs2: &str, output_parquet: &str) -> PyResult<()
             }
             0x88 | 0x99 => i += 1 + 1,
             0xBB => i += 1 + 4,
-            0xCC => i += 1 + 8,
+            0xCC => {
+                if let Some(bytes) = data.get(i + 1..).and_then(|rest| rest.first_chunk::<8>()) {
+                    unit_tables.record_number(&path, f64::from_le_bytes(*bytes));
+                }
+                i += 1 + 8;
+            }
             _ => {
                 return Err(Zs2Error::Parse {
                     offset: i,
@@ -681,10 +696,14 @@ fn zs2_channels_to_parquet(input_zs2: &str, output_parquet: &str) -> PyResult<()
                 entry.short_name
             };
             trs_to_name.insert(param_id, name);
-            // Use resolved UnitTableName when available (e.g. UT_Force -> N).
-            let mut resolved_unit = unit_table_to_symbol
-                .get(entry.unit_name.trim())
-                .cloned()
+            if entry.unit_name.trim().is_empty() {
+                continue;
+            }
+            // Resolve UnitTableName with the unit tables in the file (e.g. UT_Force -> N).
+            // An empty result means the file declares the channel as unitless (UT_NoUnit).
+            let mut resolved_unit = unit_tables
+                .unit_for_table(entry.unit_name.trim())
+                .or_else(|| unit_table_to_symbol.get(entry.unit_name.trim()).cloned())
                 .unwrap_or(entry.unit_name);
             if resolved_unit.starts_with("UT_") {
                 if let Some(symbol) = infer_unit_from_unit_table_name(&resolved_unit) {
@@ -825,16 +844,8 @@ fn zs2_channels_to_parquet(input_zs2: &str, output_parquet: &str) -> PyResult<()
                     };
 
                     // Look up unit name from TrsChannelId -> unit_names
-                    let unit = if let Some(tid) = trs_id {
-                        let explicit = trs_to_unit.get(&tid).cloned().unwrap_or_default();
-                        if explicit.trim().is_empty() {
-                            infer_unit_from_channel_name(&ch_name).to_string()
-                        } else {
-                            explicit
-                        }
-                    } else {
-                        infer_unit_from_channel_name(&ch_name).to_string()
-                    };
+                    let declared = trs_id.and_then(|tid| trs_to_unit.get(&tid));
+                    let unit = channel_unit(declared.map(String::as_str), &ch_name).to_string();
 
                     if bytes_per_item == 0 {
                         i += need;
@@ -1044,20 +1055,11 @@ fn export_enriched_params_impl(input_zs2: &str, output_parquet: &str) -> PyResul
         unit_name: String,
     }
 
-    /// A single unit entry inside a UnitTable (e.g. "mm" with Factor=1.0)
-    #[derive(Default)]
-    struct UnitTableUnit {
-        display_name: String,
-        factor: Option<f64>,
-    }
-
-    let mut dict_by_elem: HashMap<u32, DictEntry> = HashMap::new();
-    let mut cm_units_by_elem: HashMap<u32, ChannelUnitEntry> = HashMap::new();
+    let mut dict_by_elem: BTreeMap<u32, DictEntry> = BTreeMap::new();
+    let mut cm_units_by_elem: BTreeMap<u32, ChannelUnitEntry> = BTreeMap::new();
     let mut sample_params: HashMap<(u32, u32), SampleParam> = HashMap::new();
 
-    // UnitTables tracking: ut_keys[table_idx] = key name, ut_units[(table_idx, unit_idx)] = unit info
-    let mut ut_keys: HashMap<u32, String> = HashMap::new();
-    let mut ut_units: HashMap<(u32, u32), UnitTableUnit> = HashMap::new();
+    let mut unit_tables = UnitTables::default();
 
     let mut i = 4usize;
     let n = data.len();
@@ -1097,15 +1099,9 @@ fn export_enriched_params_impl(input_zs2: &str, output_parquet: &str) -> PyResul
         let leaf = path.rsplit('/').next().unwrap_or("");
         let sample_key = extract_direct_sample_parameter_key(&path);
         let in_global_dict = path.contains("/Series/EvalContext/ParamContext/EigenschaftenListe/");
-        let in_channel_manager = path.contains("/SeriesDef/TestTaskDefs/")
-            && path.contains("/ChannelManager/ChannelManager/Elem");
-        let in_unit_tables = path.starts_with("/UnitTables/") || path.contains("/UnitTables/");
+        let cm_elem_idx = extract_channel_definition_index(&path);
+        let in_channel_manager = cm_elem_idx.is_some();
         let dict_elem_idx = if in_global_dict {
-            extract_elem_index(&path)
-        } else {
-            None
-        };
-        let cm_elem_idx = if in_channel_manager {
             extract_elem_index(&path)
         } else {
             None
@@ -1152,38 +1148,7 @@ fn export_enriched_params_impl(input_zs2: &str, output_parquet: &str) -> PyResul
                     }
                 }
 
-                // UnitTables key and unit display name extraction
-                if in_unit_tables {
-                    let trimmed = text.trim().to_string();
-                    if !trimmed.is_empty() {
-                        // UnitTables/Key{N}
-                        if let Some(key_idx) = extract_unit_table_key_index(&path) {
-                            ut_keys.insert(key_idx, trimmed.clone());
-                        }
-                        // UnitTables/Elem{N}/Units/Elem{M}/DisplayName/Text
-                        if path.ends_with("/DisplayName/Text") {
-                            if let Some((tbl_idx, unit_idx)) =
-                                extract_unit_table_unit_indices(&path)
-                            {
-                                ut_units
-                                    .entry((tbl_idx, unit_idx))
-                                    .or_default()
-                                    .display_name = trimmed.clone();
-                            }
-                        }
-                        // UnitTables/Elem{N}/Units/Elem{M}/Name (fallback if no DisplayName)
-                        if path.ends_with("/Name") && path.contains("/Units/Elem") {
-                            if let Some((tbl_idx, unit_idx)) =
-                                extract_unit_table_unit_indices(&path)
-                            {
-                                let entry = ut_units.entry((tbl_idx, unit_idx)).or_default();
-                                if entry.display_name.is_empty() {
-                                    entry.display_name = trimmed;
-                                }
-                            }
-                        }
-                    }
-                }
+                unit_tables.record_text(&path, text.trim());
             }
 
             0x22 => {
@@ -1257,12 +1222,7 @@ fn export_enriched_params_impl(input_zs2: &str, output_parquet: &str) -> PyResul
                     }
                 }
 
-                // UnitTables Factor extraction
-                if in_unit_tables && path.ends_with("/Factor") {
-                    if let Some((tbl_idx, unit_idx)) = extract_unit_table_unit_indices(&path) {
-                        ut_units.entry((tbl_idx, unit_idx)).or_default().factor = Some(val);
-                    }
-                }
+                unit_tables.record_number(&path, val);
             }
 
             0xDD => {
@@ -1358,6 +1318,7 @@ fn export_enriched_params_impl(input_zs2: &str, output_parquet: &str) -> PyResul
                 let raw_u32 = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
                 let val = raw_u32 as f64;
                 i += 4;
+                unit_tables.record_number(&path, val);
 
                 if in_global_dict && path.ends_with("/ID") {
                     if let Some(elem_idx) = dict_elem_idx {
@@ -1431,42 +1392,14 @@ fn export_enriched_params_impl(input_zs2: &str, output_parquet: &str) -> PyResul
 
     let mut dict_by_param_id: HashMap<u32, (String, String, String)> = HashMap::new();
 
-    // Build UnitTable key -> base unit symbol mapping
-    // For each UnitTable, find the unit entry with Factor == 1.0 and use its DisplayName
-    let mut ut_key_to_symbol: HashMap<String, String> = HashMap::new();
-    for (tbl_idx, key_name) in &ut_keys {
-        let mut base_unit: Option<String> = None;
-        // Find the unit entry with Factor == 1.0 (base unit)
-        for ((ti, _ui), unit_info) in &ut_units {
-            if ti == tbl_idx && unit_info.factor == Some(1.0) && !unit_info.display_name.is_empty()
-            {
-                base_unit = Some(unit_info.display_name.clone());
-                break;
-            }
-        }
-        // Fallback: use first unit (index 0) if no Factor=1.0 found
-        if base_unit.is_none() {
-            if let Some(unit_info) = ut_units.get(&(*tbl_idx, 0)) {
-                if !unit_info.display_name.is_empty() {
-                    base_unit = Some(unit_info.display_name.clone());
-                }
-            }
-        }
-        if let Some(symbol) = base_unit {
-            ut_key_to_symbol.insert(key_name.clone(), symbol);
-        }
-    }
-
     for (_, d) in dict_by_elem {
         if let Some(pid) = d.param_id {
             let mut unit = d.unit.clone();
-            // If no direct EinheitName, resolve via QS_ValSetting UnitTable key
-            if unit.trim().is_empty() && !d.unit_table_key.trim().is_empty() {
-                if let Some(symbol) = ut_key_to_symbol.get(d.unit_table_key.trim()) {
-                    unit = symbol.clone();
-                } else if let Some(mapped) =
-                    infer_unit_from_unit_table_name(d.unit_table_key.trim())
-                {
+            let table_key = d.unit_table_key.trim();
+            if let Some(stored) = unit_tables.stored_unit(table_key, unit.trim()) {
+                unit = stored;
+            } else if unit.trim().is_empty() {
+                if let Some(mapped) = infer_unit_from_unit_table_name(table_key) {
                     unit = mapped.to_string();
                 }
             }
@@ -1479,7 +1412,9 @@ fn export_enriched_params_impl(input_zs2: &str, output_parquet: &str) -> PyResul
         if let Some(pid) = d.param_id {
             if !d.unit_name.trim().is_empty() {
                 let mut unit = d.unit_name.trim().to_string();
-                if let Some(mapped) = infer_unit_from_unit_table_name(&unit) {
+                if let Some(stored) = unit_tables.unit_for_table(&unit) {
+                    unit = stored;
+                } else if let Some(mapped) = infer_unit_from_unit_table_name(&unit) {
                     unit = mapped.to_string();
                 }
                 cm_unit_by_param_id.insert(pid, unit);
@@ -1598,6 +1533,21 @@ fn extract_data_channel_index(path: &str) -> Option<u32> {
     None
 }
 
+/// Extract the definition index from a path to a channel definition's own field, like
+/// ".../SeriesDef/TestTaskDefs/.../ChannelManager/ChannelManager/Elem{N}/Name/Text".
+///
+/// Returns `None` inside nested lists (".../Elem{N}/Inputs/Elem{M}/Name/Text"), whose names
+/// belong to the inputs and outputs of the channel, not to the channel itself.
+fn extract_channel_definition_index(path: &str) -> Option<u32> {
+    let (_, rest) = path.split_once("/SeriesDef/TestTaskDefs/")?;
+    let (_, rest) = rest.split_once("/ChannelManager/ChannelManager/Elem")?;
+    let (idx, field) = rest.split_once('/')?;
+    if field.split('/').any(|node| node.starts_with("Elem")) {
+        return None;
+    }
+    idx.parse::<u32>().ok()
+}
+
 fn extract_elem_index(path: &str) -> Option<u32> {
     if let Some((_, rest)) = path.rsplit_once("/EigenschaftenListe/Elem") {
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -1649,6 +1599,142 @@ fn extract_direct_sample_parameter_key(path: &str) -> Option<(u32, u32)> {
     Some((sample_idx, plist_idx))
 }
 
+/// One unit inside a unit table, e.g. "MPa" in "UT_Force/Area".
+#[derive(Default)]
+struct UnitDef {
+    name: String,
+    display_name: String,
+    factor: Option<f64>,
+    offset: f64,
+    /// Non-zero when the unit also depends on the specimen, e.g. force per cross-section.
+    kind: f64,
+    has_script: bool,
+}
+
+impl UnitDef {
+    fn label(&self) -> &str {
+        if self.display_name.is_empty() {
+            &self.name
+        } else {
+            &self.display_name
+        }
+    }
+
+    /// True if a number means the same in both units, e.g. "MPa" and "N/mm²".
+    fn is_equivalent_to(&self, other: &UnitDef) -> bool {
+        self.factor == other.factor
+            && self.offset == other.offset
+            && self.kind == other.kind
+            && !self.has_script
+            && !other.has_script
+    }
+}
+
+#[derive(Default)]
+struct UnitTable {
+    key: String,
+    base_unit_name: Option<String>,
+    units: BTreeMap<u32, UnitDef>,
+}
+
+impl UnitTable {
+    /// The unit values are stored in: the declared base unit, or the first unscaled
+    /// unit if the table does not declare one.
+    fn base_unit(&self) -> Option<&UnitDef> {
+        let units = || self.units.values();
+        self.base_unit_name
+            .as_ref()
+            .and_then(|base| units().find(|u| u.name == *base))
+            .or_else(|| units().find(|u| u.factor == Some(1.0) && !u.label().is_empty()))
+            .or_else(|| self.units.get(&0).filter(|u| !u.label().is_empty()))
+    }
+}
+
+/// The `/UnitTables` section of a .zs2 file, by table index.
+#[derive(Default)]
+struct UnitTables(BTreeMap<u32, UnitTable>);
+
+impl UnitTables {
+    /// Pick up a text node if it belongs to a unit table.
+    fn record_text(&mut self, path: &str, text: &str) {
+        if !path.contains("/UnitTables/") {
+            return;
+        }
+        if let Some(table_idx) = extract_unit_table_base_unit_index(path) {
+            // May be empty: the values of this table have no unit.
+            self.0.entry(table_idx).or_default().base_unit_name = Some(text.to_string());
+        } else if text.is_empty() {
+            // Nothing to record
+        } else if let Some(table_idx) = extract_unit_table_key_index(path) {
+            self.0.entry(table_idx).or_default().key = text.to_string();
+        } else if let Some(unit) = self.unit_mut(path) {
+            if path.ends_with("/DisplayName/Text") {
+                unit.display_name = text.to_string();
+            } else if path.ends_with("/Name") {
+                unit.name = text.to_string();
+            } else if path.ends_with("/Script/Skript") {
+                unit.has_script = true;
+            }
+        }
+    }
+
+    /// Pick up a numeric node if it belongs to a unit table.
+    fn record_number(&mut self, path: &str, value: f64) {
+        if !path.contains("/UnitTables/") {
+            return;
+        }
+        if let Some(unit) = self.unit_mut(path) {
+            if path.ends_with("/Factor") {
+                unit.factor = Some(value);
+            } else if path.ends_with("/Offset") {
+                unit.offset = value;
+            } else if path.ends_with("/Type") {
+                unit.kind = value;
+            }
+        }
+    }
+
+    fn unit_mut(&mut self, path: &str) -> Option<&mut UnitDef> {
+        let (table_idx, unit_idx) = extract_unit_table_unit_indices(path)?;
+        let table = self.0.entry(table_idx).or_default();
+        Some(table.units.entry(unit_idx).or_default())
+    }
+
+    /// Label for the unit a channel is stored in, given only its unit table.
+    ///
+    /// Prefers the familiar label (MPa over N/mm²) if it is equivalent to the base unit.
+    /// Returns `None` if the file has no such table.
+    fn unit_for_table(&self, table_key: &str) -> Option<String> {
+        let familiar = infer_unit_from_unit_table_name(table_key).unwrap_or("");
+        self.stored_unit(table_key, familiar)
+            .or_else(|| self.stored_unit(table_key, ""))
+    }
+
+    /// Label for the unit a value is stored in.
+    ///
+    /// Values are stored in the base unit of their unit table. `EinheitName` is only the
+    /// unit testXpert displays, which may need a conversion: a force shown as stress is
+    /// still stored in N. So the display unit is kept only if it is equivalent to the
+    /// base unit. Returns `None` if the table or the display unit is unknown.
+    fn stored_unit(&self, table_key: &str, display_unit: &str) -> Option<String> {
+        if table_key.is_empty() {
+            return None;
+        }
+        let table = self.0.values().find(|t| t.key == table_key)?;
+        let base = table.base_unit()?;
+        if !display_unit.is_empty() {
+            let shown = table
+                .units
+                .values()
+                .find(|u| u.name == display_unit || u.display_name == display_unit)?;
+            if shown.is_equivalent_to(base) {
+                return Some(display_unit.to_string());
+            }
+        }
+        Some(base.label().to_string())
+    }
+}
+
 /// Extract UnitTable key index from path like ".../UnitTables/Key{N}"
 fn extract_unit_table_key_index(path: &str) -> Option<u32> {
     if let Some(pos) = path.find("/UnitTables/Key") {
@@ -1659,6 +1745,12 @@ fn extract_unit_table_key_index(path: &str) -> Option<u32> {
         }
     }
     None
+}
+
+/// Extract table index from path like ".../UnitTables/Elem{N}/BaseUnitName"
+fn extract_unit_table_base_unit_index(path: &str) -> Option<u32> {
+    let (_, rest) = path.split_once("/UnitTables/Elem")?;
+    rest.strip_suffix("/BaseUnitName")?.parse::<u32>().ok()
 }
 
 /// Extract (table_idx, unit_idx) from path like ".../UnitTables/Elem{N}/Units/Elem{M}/..."
@@ -1888,10 +1980,12 @@ fn export_sample_results_impl(input_zs2: &str, output_parquet: &str) -> PyResult
         param_id: Option<u32>,
         name: String,
         unit: String,
+        unit_table_key: String,
     }
 
     let mut results_by_key: HashMap<(u32, u32, u8), ResultData> = HashMap::new();
-    let mut global_defs_by_elem: HashMap<u32, GlobalDefData> = HashMap::new();
+    let mut global_defs_by_elem: BTreeMap<u32, GlobalDefData> = BTreeMap::new();
+    let mut unit_tables = UnitTables::default();
 
     let mut i = 4usize;
     let n = data.len();
@@ -2014,6 +2108,7 @@ fn export_sample_results_impl(input_zs2: &str, output_parquet: &str) -> PyResult
                 ensure_len(i + need, n, i)?;
                 let text = decode_utf16le(&data[i..i + need])?;
                 i += need;
+                unit_tables.record_text(&path, text.trim());
 
                 if let Some(k) = key {
                     let entry = results_by_key.entry(k).or_default();
@@ -2077,7 +2172,19 @@ fn export_sample_results_impl(input_zs2: &str, output_parquet: &str) -> PyResult
 
             0xCC => {
                 ensure_len(i + 1 + 8, n, i)?;
-                i += 1 + 8;
+                i += 1;
+                let val = f64::from_le_bytes([
+                    data[i],
+                    data[i + 1],
+                    data[i + 2],
+                    data[i + 3],
+                    data[i + 4],
+                    data[i + 5],
+                    data[i + 6],
+                    data[i + 7],
+                ]);
+                i += 8;
+                unit_tables.record_number(&path, val);
             }
 
             0xDD => {
@@ -2144,6 +2251,19 @@ fn export_sample_results_impl(input_zs2: &str, output_parquet: &str) -> PyResult
                             }
                         }
                     }
+                } else if sub == 0x0011
+                    && leaf == "QS_ValSetting"
+                    && path.contains("/Series/EvalContext/ParamContext/EigenschaftenListe/")
+                {
+                    if let (Some(param_idx), Some(table_key)) = (
+                        extract_elem_index(&path),
+                        decode_unit_table_key_from_blob(&data[i..i + need]),
+                    ) {
+                        global_defs_by_elem
+                            .entry(param_idx)
+                            .or_default()
+                            .unit_table_key = table_key;
+                    }
                 }
 
                 i += need;
@@ -2154,6 +2274,7 @@ fn export_sample_results_impl(input_zs2: &str, output_parquet: &str) -> PyResult
                 i += 1;
                 let val = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
                 i += 4;
+                unit_tables.record_number(&path, val as f64);
 
                 if let Some(k) = key {
                     if is_direct_result_id_path(&path) {
@@ -2265,31 +2386,36 @@ fn export_sample_results_impl(input_zs2: &str, output_parquet: &str) -> PyResult
     sorted_results
         .sort_by_key(|((sample_id, result_id, branch), _)| (*sample_id, *result_id, *branch));
 
-    let mut global_param_defs: HashMap<u32, (String, String)> = HashMap::new();
+    let mut global_param_defs: HashMap<u32, GlobalDefData> = HashMap::new();
     for def in global_defs_by_elem.values() {
         if let Some(param_id) = def.param_id {
-            global_param_defs.insert(param_id, (def.name.clone(), def.unit.clone()));
+            global_param_defs.insert(param_id, def.clone());
         }
     }
 
     for ((sample_id, elem_idx, _branch), result_data) in sorted_results {
         let result_id = result_data.param_id.unwrap_or(elem_idx);
 
-        let (def_name, def_unit) = global_param_defs
+        let def = global_param_defs
             .get(&result_id)
             .cloned()
-            .unwrap_or((String::new(), String::new()));
+            .unwrap_or_default();
 
         let mut final_name = if result_data.name.is_empty() {
-            def_name
+            def.name
         } else {
             result_data.name.clone()
         };
-        let final_unit = if result_data.unit.is_empty() {
-            def_unit
+        let mut final_unit = if result_data.unit.is_empty() {
+            def.unit
         } else {
             result_data.unit.clone()
         };
+        if !final_unit.is_empty() {
+            if let Some(stored) = unit_tables.stored_unit(&def.unit_table_key, &final_unit) {
+                final_unit = stored;
+            }
+        }
 
         if final_name.is_empty() {
             final_name = format!("Param_{result_id}");
@@ -2353,6 +2479,19 @@ fn zs2_export_sample_results_to_parquet(input_zs2: &str, output_parquet: &str) -
     export_sample_results_impl(input_zs2, output_parquet)
 }
 
+/// Unit of a channel, given the unit declared in the file (`None` if it declares nothing).
+///
+/// The channel name is only used as a hint. It must not add a physical unit to a channel
+/// the file declares as unitless, e.g. "wahre Dehnung" (true strain) is not in mm.
+fn channel_unit<'a>(declared: Option<&'a str>, channel_name: &str) -> &'a str {
+    let guess = infer_unit_from_channel_name(channel_name);
+    match declared.map(str::trim) {
+        Some("") if guess != "index" => "",
+        Some("") | None => guess,
+        Some(unit) => unit,
+    }
+}
+
 fn infer_unit_from_channel_name(channel_name: &str) -> &'static str {
     let lower = channel_name.to_lowercase();
 
@@ -2393,4 +2532,131 @@ fn zs2fast(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(zs2_export_enriched_params_to_parquet, m)?)?;
     m.add_function(wrap_pyfunction!(zs2_export_sample_results_to_parquet, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Units are (name, display name, factor, offset, kind, script).
+    type Unit<'a> = (&'a str, &'a str, f64, f64, f64, bool);
+
+    fn tables(key: &str, base: &str, units: &[Unit]) -> UnitTables {
+        let mut t = UnitTables::default();
+        t.record_text("Doc/UnitTables/Key4", key);
+        t.record_text("Doc/UnitTables/Elem4/BaseUnitName", base);
+        for (i, (name, display, factor, offset, kind, script)) in units.iter().enumerate() {
+            let unit = format!("Doc/UnitTables/Elem4/Units/Elem{i}");
+            t.record_text(&format!("{unit}/Name"), name);
+            t.record_text(&format!("{unit}/DisplayName/Text"), display);
+            t.record_number(&format!("{unit}/Factor"), *factor);
+            t.record_number(&format!("{unit}/Offset"), *offset);
+            t.record_number(&format!("{unit}/Type"), *kind);
+            if *script {
+                t.record_text(&format!("{unit}/Script/Skript"), "arg(2)");
+            }
+        }
+        t
+    }
+
+    fn stored(t: &UnitTables, key: &str, display: &str) -> Option<String> {
+        t.stored_unit(key, display)
+    }
+
+    #[test]
+    fn declared_base_unit_wins_over_other_unscaled_units() {
+        let units = [
+            ("oK", "K", 1.0, 273.15, 0.0, false),
+            ("oC", "°C", 1.0, 0.0, 0.0, false),
+        ];
+        let t = tables("UT_Temperature", "oC", &units);
+        assert_eq!(stored(&t, "UT_Temperature", "").as_deref(), Some("°C"));
+        assert_eq!(stored(&t, "UT_Temperature", "K").as_deref(), Some("°C"));
+    }
+
+    #[test]
+    fn first_unscaled_unit_is_used_without_a_declared_base_unit() {
+        let units = [
+            ("J", "J", 0.001, 0.0, 0.0, false),
+            ("Nmm", "Nmm", 1.0, 0.0, 0.0, false),
+            ("mJ", "mJ", 1.0, 0.0, 0.0, false),
+        ];
+        let mut t = tables("UT_Energy", "", &units);
+        t.0.get_mut(&4).unwrap().base_unit_name = None;
+        assert_eq!(stored(&t, "UT_Energy", "").as_deref(), Some("Nmm"));
+    }
+
+    #[test]
+    fn display_unit_is_kept_only_if_it_needs_no_conversion() {
+        let units = [
+            ("N", "N", 1.0, 0.0, 0.0, false),
+            ("daN*0.1", "daN*0.1", 1.0, 0.0, 0.0, false),
+            ("kN", "kN", 0.001, 0.0, 0.0, false),
+            ("MPa", "MPa", 1.0, 0.0, 2.0, false),
+            ("script", "script", 1.0, 0.0, 0.0, true),
+        ];
+        let t = tables("UT_Stress", "N", &units);
+        assert_eq!(
+            stored(&t, "UT_Stress", "daN*0.1").as_deref(),
+            Some("daN*0.1")
+        );
+        for scaled in ["kN", "MPa", "script"] {
+            assert_eq!(stored(&t, "UT_Stress", scaled).as_deref(), Some("N"));
+        }
+    }
+
+    #[test]
+    fn nested_inputs_and_outputs_are_not_channel_definitions() {
+        let cm = "Doc/SeriesDef/TestTaskDefs/Elem0/ChannelManager/ChannelManager";
+        let index = |field: &str| extract_channel_definition_index(&format!("{cm}/{field}"));
+        assert_eq!(index("Elem12/Name/Text"), Some(12));
+        assert_eq!(index("Elem12/ID"), Some(12));
+        assert_eq!(index("Elem12/Inputs/Elem0/Name/Text"), None);
+        assert_eq!(index("Elem12/Outputs/Elem1/Name/Text"), None);
+        assert_eq!(
+            extract_channel_definition_index("Doc/Other/Elem1/Name/Text"),
+            None
+        );
+    }
+
+    #[test]
+    fn channel_unit_comes_from_the_unit_table_in_the_file() {
+        let mpa = |kind| ("MPa", "MPa", 1.0, 0.0, kind, false);
+        let newton = ("N", "N", 1.0, 0.0, 0.0, false);
+        let t = tables("UT_Stress", "N", &[mpa(2.0), newton]);
+        assert_eq!(t.unit_for_table("UT_Stress").as_deref(), Some("N"));
+
+        let per_area = ("N/mm2", "N/mm²", 1.0, 0.0, 0.0, false);
+        let t = tables("UT_Force/Area", "N/mm2", &[per_area, mpa(0.0)]);
+        assert_eq!(t.unit_for_table("UT_Force/Area").as_deref(), Some("MPa"));
+
+        let strain_rate = ("%L0/s", "%L0/s", 1.0, 0.0, 0.0, false);
+        let t = tables("UT_Strain/Time", "%L0/s", &[strain_rate]);
+        assert_eq!(t.unit_for_table("UT_Strain/Time").as_deref(), Some("%L0/s"));
+
+        let unitless = [
+            ("%", "%", 100.0, 0.0, 0.0, false),
+            ("", "", 1.0, 0.0, 0.0, false),
+        ];
+        let t = tables("Ratio", "", &unitless);
+        assert_eq!(t.unit_for_table("Ratio").as_deref(), Some(""));
+        assert_eq!(t.unit_for_table("UT_Force"), None);
+    }
+
+    #[test]
+    fn channel_name_does_not_override_a_unitless_channel() {
+        assert_eq!(channel_unit(Some(""), "intern_wahre Dehnung"), "");
+        assert_eq!(channel_unit(Some(""), "Belastungspunkt"), "index");
+        assert_eq!(channel_unit(Some("µm"), "Standardweg"), "µm");
+        assert_eq!(channel_unit(None, "Standardweg"), "mm");
+        assert_eq!(channel_unit(None, "Temperatur"), "");
+    }
+
+    #[test]
+    fn unknown_table_or_unit_is_left_to_the_caller() {
+        let t = tables("UT_Force", "N", &[("N", "N", 1.0, 0.0, 0.0, false)]);
+        assert_eq!(stored(&t, "UT_Other", "kN"), None);
+        assert_eq!(stored(&t, "UT_Force", "lbf"), None);
+        assert_eq!(stored(&t, "", ""), None);
+    }
 }

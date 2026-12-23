@@ -50,18 +50,18 @@ zs2fast.zs2_channels_to_parquet("input.zs2", "channels.parquet")
 channels = pl.read_parquet("channels.parquet")
 print(channels.filter(pl.col('unit').is_not_null()).head())
 
-# Export calculated test results (Bruchbild, elongation, max force, etc.)
-# Units are resolved from EinheitName → QS_ValSetting blob → UnitTables
-zs2fast.zs2_export_enriched_params_to_parquet("input.zs2", "evaluated_params.parquet")
+# Export the parameters stored on each sample (Bruchbild, dimensions, settings, etc.)
+# Calculated results such as max force are not included, see sample results below
+zs2fast.zs2_export_enriched_params_to_parquet("input.zs2", "params.parquet")
 # columns: sample_idx, param_id, short_name, param_name, unit, value, value_text
-params = pl.read_parquet("evaluated_params.parquet")
+params = pl.read_parquet("params.parquet")
 print(params.filter(pl.col('value').is_not_null()).head())
 
-# Extract per-sample test settings and parameters (not calculated results)
-zs2fast.zs2_export_sample_results_to_parquet("input.zs2", "sample_params.parquet")
+# Export all per-sample results, including calculated ones (max force, elongation, etc.)
+zs2fast.zs2_export_sample_results_to_parquet("input.zs2", "sample_results.parquet")
 # columns: sample_id, result_id, result_name, unit, value_text, value
-sample_params = pl.read_parquet("sample_params.parquet")
-print(sample_params.head())
+sample_results = pl.read_parquet("sample_results.parquet")
+print(sample_results.head())
 ```
 
 ## Which Parameter Export Should I Use?
@@ -70,13 +70,13 @@ Both APIs read the per-sample `ParameterListe`, but they optimize for different 
 
 | Function | Primary goal | Output columns | Notes |
 |---|---|---|---|
-| `zs2_export_enriched_params_to_parquet` | Build a normalized parameter table with strong metadata enrichment | `sample_idx, param_id, short_name, param_name, unit, value, value_text` | Best for analysis tables where stable names/units matter most |
-| `zs2_export_sample_results_to_parquet` | Preserve per-sample result rows as stored/evaluated in `ParameterListe` | `sample_id, result_id, result_name, unit, value_text, value` | Includes branch-aware parsing to avoid nested/outer path collisions |
+| `zs2_export_enriched_params_to_parquet` | Build a normalized parameter table with strong metadata enrichment | `sample_idx, param_id, short_name, param_name, unit, value, value_text` | Best for analysis tables where stable names/units matter most. Does not include calculated results |
+| `zs2_export_sample_results_to_parquet` | Preserve per-sample result rows as stored/evaluated in `ParameterListe` | `sample_id, result_id, result_name, unit, value_text, value` | Includes calculated results (max force, elongation, etc.). Branch-aware parsing avoids nested/outer path collisions |
 
 ### Practical Rule
 
-- Use `zs2_export_enriched_params_to_parquet` when you want a canonical analysis-ready parameter table.
-- Use `zs2_export_sample_results_to_parquet` when you want the closest representation of per-sample evaluated result entries.
+- Use `zs2_export_enriched_params_to_parquet` when you want a canonical analysis-ready table of the sample's parameters.
+- Use `zs2_export_sample_results_to_parquet` when you want calculated results, or the closest representation of per-sample evaluated result entries.
 
 ## Naming and Deprecation
 
@@ -97,10 +97,15 @@ Use the new names in notebooks and scripts going forward.
 The parser automatically resolves measurement units using a 3-tier strategy:
 
 1. **Direct unit name** (`EinheitName` field) — Direct unit symbol (mm, N, MPa, etc.)
-2. **Unit table key** (from `QS_ValSetting` binary blob) — References `/UnitTables` section (UT_Length → mm, UT_Force → N, etc.)
-3. **Fallback inference** — Attempts to infer units from table key name
+2. **Unit table** (key from `UnitTableName` for channels, `QS_ValSetting` for parameters) — Uses the base unit the file declares in its `/UnitTables` section (UT_Length → mm, UT_Force → N, etc.)
+3. **Fallback inference** — Only if the file has no matching unit table: infers units from the table key name
 
 Channels typically use tier 1–2, while evaluated parameters primarily use tiers 2–3. This ensures maximum unit coverage across different .zs2 file structures.
+
+In every export, `unit` is the unit the value is stored in, which can differ from the unit
+testXpert displays. For example, testXpert may show a maximum force as stress in MPa, while
+the file stores the force in N. In that case the export says `N`; divide by the cross-section to
+get MPa.
 
 ## Development
 
